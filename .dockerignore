@@ -1,0 +1,9 @@
+.git
+.gitignore
+docs/
+*.json
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+README.md

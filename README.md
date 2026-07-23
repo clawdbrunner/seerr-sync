@@ -94,6 +94,33 @@ docker run -d \
   ghcr.io/clawdbrunner/seerr-sync:latest
 ```
 
+### Docker Compose (TrueNAS)
+
+```yaml
+services:
+  seerr-sync:
+    image: ghcr.io/clawdbrunner/seerr-sync:latest
+    container_name: seerr-sync
+    cpus: 1.0
+    restart: unless-stopped
+    environment:
+      TZ: America/Puerto_Rico
+    volumes:
+      - /mnt/tank/apps/seerr-sync/config:/config
+    networks:
+      - smtp-relay
+
+networks:
+  smtp-relay:
+    external: true
+```
+
+### Building
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/clawdbrunner/seerr-sync:latest .
+```
+
 ### First-run considerations
 
 - **Import all users** into the subordinate Seerr instance first (via Plex/Jellyfin import) so `email_match` can find them
