@@ -569,6 +569,12 @@ def _create_request(
             req_id = response.get("id")
             if req_id:
                 return req_id, None
+            # Seerr returns a message-only body (HTTP 202 with
+            # {"message": "No seasons available to request"}) when all
+            # requested seasons are already in the library.
+            msg = response.get("message", "")
+            if "no seasons available" in msg.lower():
+                return None, "already_available"
             # Seerr returns the media object (with "type" and "media" keys,
             # no "id") when the content is already available — there's nothing
             # to create. Treat as already-available, not a failure.
