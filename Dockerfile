@@ -10,7 +10,7 @@ RUN mkdir /app && \
     mkdir /config && \
     chown appuser:appuser /config
 
-COPY seerr_sync.py /app/seerr_sync.py
+COPY --chown=appuser:appuser seerr_sync.py /app/seerr_sync.py
 
 VOLUME /config
 
