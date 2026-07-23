@@ -241,6 +241,7 @@ def _seerr_req(
     headers = {
         "X-Api-Key": api_key,
         "Accept": "application/json",
+        "User-Agent": "seerr-sync/1.0",
     }
     body = None
     if data is not None:
