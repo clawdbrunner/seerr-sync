@@ -569,7 +569,12 @@ def _create_request(
             req_id = response.get("id")
             if req_id:
                 return req_id, None
-            # Response exists but no id - unexpected response shape
+            # Seerr returns the media object (with "type" and "media" keys,
+            # no "id") when the content is already available — there's nothing
+            # to create. Treat as already-available, not a failure.
+            if response.get("type") and response.get("media"):
+                return None, "already_available"
+            # Genuinely unexpected response
             return None, f"response missing id: {json.dumps(response)[:200]}"
         return None, "empty response"
     except urllib.error.HTTPError as e:
@@ -582,6 +587,10 @@ def _create_request(
         if e.code == 409:
             # Conflict - request already exists, not really an error
             return None, "already_exists"
+        # Seerr returns 400 with "No seasons available to request" when all
+        # requested seasons are already in the library. Not a real failure.
+        if e.code == 400 and "no seasons available" in error_msg.lower():
+            return None, "already_available"
         return None, error_msg
     except Exception as e:
         return None, str(e)
@@ -842,8 +851,8 @@ def run_sync_cycle(cfg: dict) -> None:
                         _update_request_status(
                             sub_url, sub_api_key, new_id, REQUEST_STATUS_APPROVED
                         )
-                elif error_msg == "already_exists":
-                    # Not really a failure, just already there
+                elif error_msg in ("already_exists", "already_available"):
+                    # Not really a failure, just already there or already in library
                     stats["already_synced"] += 1
                 else:
                     stats["failed"] += 1
