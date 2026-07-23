@@ -1,0 +1,13 @@
+# Real config (contains API keys)
+seerr_sync_config.json
+
+# Sync state
+seerr_sync_state.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# OS
+.DS_Store

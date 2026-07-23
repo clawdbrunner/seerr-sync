@@ -1,0 +1,25 @@
+{
+  "enabled": true,
+  "poll_interval_seconds": 60,
+  "log_level": "INFO",
+  "primary": {
+    "url": "https://seerr.your-elfhosted-domain.example",
+    "api_key": "ELFHOSTED_SEERR_API_KEY"
+  },
+  "subordinates": [
+    {
+      "url": "http://192.168.50.81:5055",
+      "api_key": "LOCAL_JELLYSEERR_API_KEY"
+    }
+  ],
+  "options": {
+    "sync_pending": true,
+    "sync_approved": true,
+    "sync_declined": false,
+    "sync_deletes": false,
+    "retry_failed_after_hours": 24,
+    "user_mapping": "email_match",
+    "user_fallback": "admin",
+    "strip_4k_flag": true
+  }
+}

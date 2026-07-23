@@ -1,0 +1,926 @@
+--- DUMB/utils/seerr_sync.py	2026-07-23 00:42:12.443236566 +0000
++++ seerr_sync.py	2026-07-23 01:37:04.676301678 +0000
+@@ -1,25 +1,193 @@
++#!/usr/bin/env python3
+ """
+-Seerr Sync - One-way request replication from primary to subordinate Seerr instances.
++seerr-sync (standalone) — one-way request replication from a primary Seerr
++instance to one or more subordinate Seerr instances.
+ 
+-This module polls a primary Seerr instance for media requests and replicates them
+-to any number of subordinate instances. Each subordinate operates independently
+-with its own Arr stack configuration.
++Extracted from I-am-PUID-0/DUMB (utils/seerr_sync.py, dev branch @ 2026-07)
++and adapted to run outside the DUMB platform. Core engine (polling,
++fingerprinting, status propagation, delete mirroring, state persistence,
++failure retry) is kept structurally identical to upstream for easy diffing.
++
++Changes vs upstream:
++  1. DUMB internals replaced:
++       - utils.global_logger -> stdlib logging (level via config/env)
++       - utils.config_loader.CONFIG_MANAGER -> flat JSON config file
++       - utils.url_security -> inlined verbatim below
++  2. Internal-instance support removed. This build is external-only: both the
++     primary and all subordinates are reached by URL + API key. All
++     _get_seerr_connection / settings.json key-reading code is gone.
++  3. USER ATTRIBUTION IMPLEMENTED. Upstream's docs/schema advertise
++     options.user_mapping ("admin" | "email_match") but no upstream code reads
++     it — every synced request is created as the API-key owner. This build
++     implements it: with "email_match", the subordinate's user list is fetched
++     (GET /api/v1/user, paginated, cached per cycle) and the request is
++     created with "userId" set to the local user whose email / plexUsername /
++     username matches the primary request's requestedBy. Requires the
++     subordinate API key to be an admin key (the main Seerr API key is).
++     options.user_fallback controls a non-match: "admin" creates the request
++     as the key owner (warning logged); "skip" records it as a failure so it
++     is retried after retry_failed_after_hours (e.g. after you import the
++     missing user).
++  4. options.strip_4k_flag (default false): force is4k=false on requests
++     created on subordinates. For stacks that dropped the HD/4K Arr split and
++     handle 4K via quality profiles. Fingerprinting still tracks the
++     primary's is4k, so an HD and a 4K request for the same title collapse
++     into one subordinate request (the second create is a 409 and is recorded
++     as already synced).
++  5. Runs in the foreground (container PID 1 friendly); clean exit on
++     SIGTERM/SIGINT; state is saved after every cycle as upstream does.
++
++Configuration
++-------------
++JSON file, path from $SEERR_SYNC_CONFIG (default /config/seerr_sync_config.json):
++
++{
++  "enabled": true,
++  "poll_interval_seconds": 60,          // min 10
++  "log_level": "INFO",
++  "primary":      { "url": "https://seerr.example.com", "api_key": "..." },
++  "subordinates": [
++    { "url": "http://192.168.1.10:5055", "api_key": "..." }
++  ],
++  "options": {
++    "sync_pending":  true,
++    "sync_approved": true,
++    "sync_declined": false,
++    "sync_deletes":  false,             // see WARNING below
++    "retry_failed_after_hours": 24,     // 0 = retry every cycle
++    "user_mapping":  "email_match",     // "email_match" | "admin"
++    "user_fallback": "admin",           // "admin" | "skip"
++    "strip_4k_flag": false
++  }
++}
++
++State file: $SEERR_SYNC_STATE (default /config/seerr_sync_state.json), same
++format as upstream, so a state file produced by DUMB is reusable here.
++
++WARNING (inherited from upstream): delete mirroring compares the subordinate
++state against the *filtered* polled set. If sync_declined=false and a request
++is declined on the primary, it vanishes from the polled set and
++sync_deletes=true will delete it from subordinates. Enable sync_deletes only
++if that behavior is acceptable.
++
++No third-party dependencies. Python 3.9+.
+ """
+ 
+-from utils.global_logger import logger
+-from utils.config_loader import CONFIG_MANAGER
+-from utils.url_security import safe_request, safe_urlopen
+ from typing import Optional
+-import json, os, time, threading, urllib.request, urllib.error
++import json
++import logging
++import os
++import signal
++import sys
++import time
++import urllib.error
++import urllib.request
++from urllib.parse import urlparse
++
++# ---------------------------------------------------------------------------
++# Logging (replaces utils.global_logger)
++# ---------------------------------------------------------------------------
++
++logging.basicConfig(
++    stream=sys.stdout,
++    format="%(asctime)s %(levelname)s %(message)s",
++    datefmt="%Y-%m-%dT%H:%M:%S%z",
++    level=os.environ.get("SEERR_SYNC_LOG_LEVEL", "INFO").upper(),
++)
++logger = logging.getLogger("seerr-sync")
++
++# ---------------------------------------------------------------------------
++# URL safety helpers (inlined from utils/url_security.py, unchanged)
++# ---------------------------------------------------------------------------
++
++ALLOWED_URL_SCHEMES = {"http", "https"}
++
++
++def validate_url_scheme(url: str) -> str:
++    parsed = urlparse(url)
++    if parsed.scheme not in ALLOWED_URL_SCHEMES:
++        allowed = ", ".join(sorted(ALLOWED_URL_SCHEMES))
++        raise ValueError(f"Unsupported URL scheme for {url!r}; expected {allowed}")
++    if not parsed.netloc:
++        raise ValueError(f"Missing host for URL: {url!r}")
++    if parsed.username is not None or parsed.password is not None:
++        raise ValueError(f"User credentials are not allowed in URL: {url!r}")
++    return url
++
++
++def safe_request(url: str, **kwargs) -> urllib.request.Request:
++    safe_url = validate_url_scheme(url)
++    return urllib.request.Request(safe_url, **kwargs)
++
++
++def safe_urlopen(target, **kwargs):
++    url = target.full_url if isinstance(target, urllib.request.Request) else target
++    validate_url_scheme(url)
++    return urllib.request.urlopen(target, **kwargs)
++
++
++# ---------------------------------------------------------------------------
++# Configuration (replaces utils.config_loader.CONFIG_MANAGER)
++# ---------------------------------------------------------------------------
+ 
+-_SYNC_STATE_FILE = "/config/seerr_sync_state.json"
+-_SYNC_THREAD = None
++_CONFIG_FILE = os.environ.get("SEERR_SYNC_CONFIG", "/config/seerr_sync_config.json")
++_SYNC_STATE_FILE = os.environ.get("SEERR_SYNC_STATE", "/config/seerr_sync_state.json")
+ 
+-# Request status constants from Seerr API
++# Request status constants from the Seerr API
+ REQUEST_STATUS_PENDING = 1
+ REQUEST_STATUS_APPROVED = 2
+ REQUEST_STATUS_DECLINED = 3
+ 
++_SHUTDOWN = False
++
++
++def _load_config() -> dict:
++    """Load the JSON config file. Re-read every cycle so edits apply live."""
++    try:
++        with open(_CONFIG_FILE, "r") as f:
++            return json.load(f)
++    except FileNotFoundError:
++        logger.error("Config file not found: %s", _CONFIG_FILE)
++    except Exception as e:
++        logger.error("Failed to load config %s: %s", _CONFIG_FILE, e)
++    return {}
++
++
++def validate_config(cfg: dict) -> list:
++    """Validate the config. Returns a list of error strings (empty = OK)."""
++    errors = []
++    if not cfg.get("enabled"):
++        return []  # Sync disabled, no validation needed
++
++    primary = cfg.get("primary", {})
++    if not primary.get("url"):
++        errors.append("primary.url is not set.")
++    if not primary.get("api_key"):
++        errors.append("primary.api_key is not set.")
++
++    subs = cfg.get("subordinates", [])
++    if not subs:
++        errors.append("No subordinates defined. Need at least one.")
++    for i, sub in enumerate(subs):
++        if not sub.get("url"):
++            errors.append(f"Subordinate {i + 1} is missing url.")
++        if not sub.get("api_key"):
++            errors.append(f"Subordinate {i + 1} is missing api_key.")
++
++    options = cfg.get("options", {})
++    um = options.get("user_mapping", "admin")
++    if um not in ("admin", "email_match"):
++        errors.append(f"options.user_mapping must be 'admin' or 'email_match', got {um!r}.")
++    uf = options.get("user_fallback", "admin")
++    if uf not in ("admin", "skip"):
++        errors.append(f"options.user_fallback must be 'admin' or 'skip', got {uf!r}.")
++    return errors
++
++
++# ---------------------------------------------------------------------------
++# Sync state persistence (unchanged from upstream)
++# ---------------------------------------------------------------------------
++
+ 
+ def _load_sync_state() -> dict:
+     """Load persistent sync state from file."""
+@@ -42,6 +210,11 @@
+         logger.warning("Failed to save seerr sync state: %s", e)
+ 
+ 
++# ---------------------------------------------------------------------------
++# Seerr HTTP helpers (unchanged from upstream)
++# ---------------------------------------------------------------------------
++
++
+ def _seerr_req(
+     url: str,
+     api_key: str,
+@@ -58,7 +231,6 @@
+     if data is not None:
+         headers["Content-Type"] = "application/json"
+         body = json.dumps(data).encode("utf-8")
+-
+     req = safe_request(url, data=body, headers=headers, method=method)
+     try:
+         with safe_urlopen(req, timeout=timeout) as resp:
+@@ -92,47 +264,6 @@
+     return f"{media_type}:{tmdb_id}:{is_4k}"
+ 
+ 
+-def _get_seerr_connection(instance_name: str) -> Optional[tuple[str, str, int]]:
+-    """Get connection info for an internal Seerr instance.
+-
+-    Returns (url, api_key, port) or None if not available.
+-    """
+-    seerr_cfg = CONFIG_MANAGER.get("seerr", {})
+-    instances = seerr_cfg.get("instances", {})
+-    inst = instances.get(instance_name, {})
+-
+-    if not inst.get("enabled"):
+-        return None
+-
+-    port = inst.get("port")
+-    if not port:
+-        return None
+-
+-    # Read API key from Seerr settings file
+-    config_file = inst.get("config_file", "")
+-    api_key = _read_seerr_api_key(config_file)
+-    if not api_key:
+-        return None
+-
+-    url = f"http://127.0.0.1:{port}"
+-    return url, api_key, port
+-
+-
+-def _read_seerr_api_key(config_file: str) -> str:
+-    """Read API key from Seerr settings.json."""
+-    if not config_file or not os.path.exists(config_file):
+-        return ""
+-    try:
+-        with open(config_file, "r") as f:
+-            settings = json.load(f)
+-        # Seerr stores API key in main.apiKey
+-        main = settings.get("main", {})
+-        return main.get("apiKey", "")
+-    except Exception as e:
+-        logger.debug("Failed to read Seerr API key from %s: %s", config_file, e)
+-        return ""
+-
+-
+ def _wait_for_seerr(url: str, api_key: str, timeout_s: int = 30) -> bool:
+     """Wait for a Seerr instance to be ready."""
+     deadline = time.time() + max(1, timeout_s)
+@@ -146,12 +277,16 @@
+     return False
+ 
+ 
+-def _poll_requests(url: str, api_key: str, options: dict) -> list[dict]:
++# ---------------------------------------------------------------------------
++# Primary polling (unchanged from upstream)
++# ---------------------------------------------------------------------------
++
++
++def _poll_requests(url: str, api_key: str, options: dict) -> list:
+     """Poll all requests from a Seerr instance."""
+     requests = []
+     take = 100
+     skip = 0
+-
+     while True:
+         try:
+             endpoint = _join_url(
+@@ -160,11 +295,9 @@
+             response = _seerr_req(endpoint, api_key)
+             if not response:
+                 break
+-
+             results = response.get("results", [])
+             if not results:
+                 break
+-
+             for req in results:
+                 # Filter by status based on options
+                 status = req.get("status")
+@@ -180,26 +313,101 @@
+                     "sync_declined", False
+                 ):
+                     continue
+-
+                 requests.append(req)
+-
+             # Check if there are more pages
+             page_info = response.get("pageInfo", {})
+             total_results = page_info.get("results", 0)
+             if skip + len(results) >= total_results:
+                 break
+             skip += take
+-
+         except Exception as e:
+             logger.warning("Failed to poll requests from %s: %s", url, e)
+             break
+-
+     return requests
+ 
+ 
++# ---------------------------------------------------------------------------
++# User mapping (NEW — implements what upstream only documents)
++# ---------------------------------------------------------------------------
++
++
++def _fetch_user_map(url: str, api_key: str) -> dict:
++    """Fetch all users from a Seerr instance and index them for matching.
++
++    Returns {"by_email": {email_lower: id}, "by_name": {name_lower: id}}.
++    "by_name" indexes plexUsername, jellyfinUsername, and username.
++    """
++    by_email = {}
++    by_name = {}
++    take = 100
++    skip = 0
++    while True:
++        endpoint = _join_url(url, f"/api/v1/user?take={take}&skip={skip}")
++        response = _seerr_req(endpoint, api_key)
++        if not response:
++            break
++        results = response.get("results", [])
++        if not results:
++            break
++        for user in results:
++            uid = user.get("id")
++            if uid is None:
++                continue
++            email = (user.get("email") or "").strip().lower()
++            if email:
++                by_email.setdefault(email, uid)
++            for key in ("plexUsername", "jellyfinUsername", "username"):
++                name = (user.get(key) or "").strip().lower()
++                if name:
++                    by_name.setdefault(name, uid)
++        page_info = response.get("pageInfo", {})
++        total_results = page_info.get("results", 0)
++        if skip + len(results) >= total_results:
++            break
++        skip += take
++    return {"by_email": by_email, "by_name": by_name}
++
++
++def _map_user_id(primary_request: dict, user_map: dict) -> Optional[int]:
++    """Resolve the subordinate userId for a primary request's requester.
++
++    Matches by email first, then plex/jellyfin/local username. Returns None if
++    no match.
++    """
++    requested_by = primary_request.get("requestedBy") or {}
++    email = (requested_by.get("email") or "").strip().lower()
++    if email and email in user_map.get("by_email", {}):
++        return user_map["by_email"][email]
++    for key in ("plexUsername", "jellyfinUsername", "username"):
++        name = (requested_by.get(key) or "").strip().lower()
++        if name and name in user_map.get("by_name", {}):
++            return user_map["by_name"][name]
++    return None
++
++
++def _requester_label(primary_request: dict) -> str:
++    """Human-readable requester identity for logs."""
++    requested_by = primary_request.get("requestedBy") or {}
++    return (
++        requested_by.get("email")
++        or requested_by.get("plexUsername")
++        or requested_by.get("username")
++        or f"user#{requested_by.get('id', '?')}"
++    )
++
++
++# ---------------------------------------------------------------------------
++# Subordinate mutations (upstream, extended with userId + strip_4k_flag)
++# ---------------------------------------------------------------------------
++
++
+ def _create_request(
+-    url: str, api_key: str, primary_request: dict
+-) -> tuple[Optional[int], Optional[str]]:
++    url: str,
++    api_key: str,
++    primary_request: dict,
++    options: dict,
++    user_map: Optional[dict],
++):
+     """Create a new request on a subordinate instance.
+ 
+     Returns (request_id, error_message). If successful, error_message is None.
+@@ -212,12 +420,30 @@
+     if not media_type or not tmdb_id:
+         return None, "missing media type or TMDB ID"
+ 
++    is_4k = primary_request.get("is4k", False)
++    if options.get("strip_4k_flag", False):
++        is_4k = False
++
+     payload = {
+         "mediaType": media_type,
+         "mediaId": tmdb_id,
+-        "is4k": primary_request.get("is4k", False),
++        "is4k": is_4k,
+     }
+ 
++    # User attribution (see module docstring, change #3)
++    if options.get("user_mapping", "admin") == "email_match":
++        user_id = _map_user_id(primary_request, user_map or {})
++        if user_id is not None:
++            payload["userId"] = user_id
++        elif options.get("user_fallback", "admin") == "skip":
++            return None, f"no local user match for {_requester_label(primary_request)}"
++        else:
++            logger.warning(
++                "Seerr sync: no local user match for %s (tmdb=%s); creating as API-key owner",
++                _requester_label(primary_request),
++                tmdb_id,
++            )
++
+     # For TV shows, include seasons if specified
+     if media_type == "tv":
+         seasons = primary_request.get("seasons", [])
+@@ -243,7 +469,7 @@
+             req_id = response.get("id")
+             if req_id:
+                 return req_id, None
+-            # Response exists but no id - might indicate partial success or unexpected response
++            # Response exists but no id - unexpected response shape
+             return None, f"response missing id: {json.dumps(response)[:200]}"
+         return None, "empty response"
+     except urllib.error.HTTPError as e:
+@@ -253,7 +479,6 @@
+             error_msg = error_data.get("message", f"HTTP {e.code}")
+         except Exception:
+             error_msg = f"HTTP {e.code}"
+-
+         if e.code == 409:
+             # Conflict - request already exists, not really an error
+             return None, "already_exists"
+@@ -262,9 +487,7 @@
+         return None, str(e)
+ 
+ 
+-def _update_request_status(
+-    url: str, api_key: str, request_id: int, status: int
+-) -> bool:
++def _update_request_status(url: str, api_key: str, request_id: int, status: int) -> bool:
+     """Update a request's status (approve/decline)."""
+     try:
+         if status == REQUEST_STATUS_APPROVED:
+@@ -273,7 +496,6 @@
+             endpoint = _join_url(url, f"/api/v1/request/{request_id}/decline")
+         else:
+             return False
+-
+         _seerr_req(endpoint, api_key, method="POST")
+         return True
+     except Exception as e:
+@@ -294,178 +516,41 @@
+ 
+ def _get_subordinate_label(sub: dict) -> str:
+     """Get a human-readable label for a subordinate."""
+-    if sub.get("type") == "internal":
+-        return f"internal:{sub.get('instance', 'unknown')}"
+     return sub.get("url", "unknown")
+ 
+ 
+-def validate_seerr_sync_config() -> list[str]:
+-    """Validate the seerr_sync configuration. Returns list of errors."""
+-    errors = []
+-
+-    sync_cfg = CONFIG_MANAGER.get("seerr_sync", {})
+-    if not sync_cfg.get("enabled"):
+-        return []  # Sync disabled, no validation needed
+-
+-    seerr_cfg = CONFIG_MANAGER.get("seerr", {})
+-    instances = seerr_cfg.get("instances", {})
+-    external_primary = sync_cfg.get("external_primary", {})
+-    external_primary_enabled = external_primary.get("enabled", False)
+-
+-    # Collect roles from internal instances
+-    primaries = []
+-    subordinates = []
+-
+-    for name, inst in instances.items():
+-        if not inst.get("enabled"):
+-            continue
+-        role = inst.get("sync_role", "disabled")
+-        if role == "primary":
+-            primaries.append(name)
+-        elif role == "subordinate":
+-            subordinates.append(name)
+-
+-    # Rule 1: Only one primary allowed
+-    if len(primaries) > 1:
+-        errors.append(f"Multiple primaries defined: {primaries}. Only one allowed.")
+-
+-    # Rule 2: If external primary, no internal primary allowed
+-    if external_primary_enabled and primaries:
+-        errors.append(
+-            f"External primary enabled but internal primary also defined: {primaries}"
+-        )
+-
+-    # Rule 3: Must have exactly one primary (internal or external)
+-    if not external_primary_enabled and len(primaries) == 0:
+-        errors.append(
+-            "No primary defined. Set one instance to sync_role='primary' or enable external_primary."
+-        )
+-
+-    # Rule 4: Validate external primary has required fields
+-    if external_primary_enabled:
+-        if not external_primary.get("url"):
+-            errors.append("External primary enabled but URL is not set.")
+-        if not external_primary.get("api_key"):
+-            errors.append("External primary enabled but API key is not set.")
+-
+-    # Rule 5: Must have at least one subordinate
+-    external_subs = sync_cfg.get("external_subordinates", [])
+-    if not subordinates and not external_subs:
+-        errors.append(
+-            "No subordinates defined. Need at least one internal or external subordinate."
+-        )
+-
+-    # Rule 6: Validate external subordinates have required fields
+-    for i, sub in enumerate(external_subs):
+-        if not sub.get("url"):
+-            errors.append(f"External subordinate {i+1} is missing URL.")
+-        if not sub.get("api_key"):
+-            errors.append(f"External subordinate {i+1} is missing API key.")
+-
+-    return errors
+-
+-
+-def _get_primary_connection(sync_cfg: dict) -> Optional[tuple[str, str]]:
+-    """Get the primary Seerr connection (url, api_key)."""
+-    external_primary = sync_cfg.get("external_primary", {})
+-
+-    if external_primary.get("enabled"):
+-        url = external_primary.get("url", "").rstrip("/")
+-        api_key = external_primary.get("api_key", "")
+-        if url and api_key:
+-            return url, api_key
+-        return None
+-
+-    # Find internal primary
+-    seerr_cfg = CONFIG_MANAGER.get("seerr", {})
+-    instances = seerr_cfg.get("instances", {})
+-
+-    for name, inst in instances.items():
+-        if not inst.get("enabled"):
+-            continue
+-        if inst.get("sync_role") == "primary":
+-            conn = _get_seerr_connection(name)
+-            if conn:
+-                return conn[0], conn[1]
+-
+-    return None
+-
+-
+-def _get_subordinate_connections(sync_cfg: dict) -> list[dict]:
+-    """Get all subordinate connections with metadata."""
+-    subordinates = []
+-
+-    # Internal subordinates
+-    seerr_cfg = CONFIG_MANAGER.get("seerr", {})
+-    instances = seerr_cfg.get("instances", {})
+-
+-    for name, inst in instances.items():
+-        if not inst.get("enabled"):
+-            continue
+-        if inst.get("sync_role") == "subordinate":
+-            conn = _get_seerr_connection(name)
+-            if conn:
+-                subordinates.append(
+-                    {
+-                        "type": "internal",
+-                        "instance": name,
+-                        "url": conn[0],
+-                        "api_key": conn[1],
+-                    }
+-                )
+-
+-    # External subordinates
+-    external_subs = sync_cfg.get("external_subordinates", [])
+-    for sub in external_subs:
+-        url = sub.get("url", "").rstrip("/")
+-        api_key = sub.get("api_key", "")
+-        if url and api_key:
+-            subordinates.append(
+-                {
+-                    "type": "external",
+-                    "url": url,
+-                    "api_key": api_key,
+-                }
+-            )
+-
+-    return subordinates
++# ---------------------------------------------------------------------------
++# Sync cycle (upstream logic; external-only, user-map cache added)
++# ---------------------------------------------------------------------------
+ 
+ 
+-def run_sync_cycle() -> None:
++def run_sync_cycle(cfg: dict) -> None:
+     """Run a single sync cycle."""
+-    sync_cfg = CONFIG_MANAGER.get("seerr_sync", {})
+-
+-    if not sync_cfg.get("enabled"):
++    if not cfg.get("enabled"):
+         return
+ 
+-    # Validate config
+-    errors = validate_seerr_sync_config()
++    errors = validate_config(cfg)
+     if errors:
+         for error in errors:
+             logger.error("Seerr sync config error: %s", error)
+         return
+ 
+-    options = sync_cfg.get("options", {})
++    options = cfg.get("options", {})
+     state = _load_sync_state()
+ 
+-    # Get primary connection
+-    primary_conn = _get_primary_connection(sync_cfg)
+-    if not primary_conn:
+-        logger.warning("Seerr sync: Could not connect to primary instance")
+-        return
+-
+-    primary_url, primary_api_key = primary_conn
++    primary = cfg.get("primary", {})
++    primary_url = primary.get("url", "").rstrip("/")
++    primary_api_key = primary.get("api_key", "")
+ 
+     # Wait for primary to be ready
+     if not _wait_for_seerr(primary_url, primary_api_key, timeout_s=10):
+-        logger.debug("Seerr sync: Primary instance not ready, skipping cycle")
++        logger.warning("Seerr sync: Primary instance not ready, skipping cycle")
+         return
+ 
+-    # Get subordinate connections
+-    subordinates = _get_subordinate_connections(sync_cfg)
+-    if not subordinates:
+-        logger.warning("Seerr sync: No subordinates available")
+-        return
++    subordinates = [
++        {"url": s.get("url", "").rstrip("/"), "api_key": s.get("api_key", "")}
++        for s in cfg.get("subordinates", [])
++    ]
+ 
+     # Poll requests from primary
+     primary_requests = _poll_requests(primary_url, primary_api_key, options)
+@@ -476,10 +561,7 @@
+         fp = _request_fingerprint(req)
+         primary_fingerprints[fp] = req
+ 
+-    # Track sync statistics per subordinate
+     total_requests = len(primary_requests)
+-
+-    # Get retry settings
+     retry_failed_after_hours = options.get("retry_failed_after_hours", 24)
+ 
+     # Sync to each subordinate
+@@ -488,7 +570,6 @@
+         sub_url = sub["url"]
+         sub_api_key = sub["api_key"]
+ 
+-        # Stats for this subordinate
+         stats = {
+             "new": 0,
+             "already_synced": 0,
+@@ -503,12 +584,15 @@
+             logger.warning("Seerr sync: Subordinate %s not ready, skipping", sub_label)
+             continue
+ 
++        # User map is fetched lazily, at most once per subordinate per cycle
++        user_map: Optional[dict] = None
++        need_user_map = options.get("user_mapping", "admin") == "email_match"
++
+         # Process each primary request
+         for fp, req in primary_fingerprints.items():
+             req_state = state.get("requests", {}).get(fp, {})
+             sub_state = req_state.get("subordinates", {}).get(sub_label, {})
+ 
+-            # Check if already synced
+             existing_id = sub_state.get("id")
+             existing_status = sub_state.get("status")
+             current_status = req.get("status")
+@@ -537,11 +621,9 @@
+                                 media.get("tmdbId", "?"),
+                             )
+                             stats["status_updated"] += 1
+-                            # Update state
+-                            if fp not in state.get("requests", {}):
+-                                state.setdefault("requests", {})[fp] = {
+-                                    "subordinates": {}
+-                                }
++                            state.setdefault("requests", {}).setdefault(
++                                fp, {"subordinates": {}}
++                            )
+                             state["requests"][fp].setdefault("subordinates", {})[
+                                 sub_label
+                             ] = {
+@@ -562,7 +644,6 @@
+                 failed_info = state.get("failed", {}).get(failed_key, {})
+                 if failed_info:
+                     failed_at = failed_info.get("failed_at", "")
+-                    # Check if we should retry
+                     if failed_at and retry_failed_after_hours > 0:
+                         try:
+                             failed_time = time.mktime(
+@@ -575,46 +656,57 @@
+                         except Exception:
+                             pass  # If we can't parse time, try again
+ 
++                # Lazily fetch the subordinate's user map on first need
++                if need_user_map and user_map is None:
++                    try:
++                        user_map = _fetch_user_map(sub_url, sub_api_key)
++                        logger.debug(
++                            "Seerr sync: Loaded %d users (by email) from %s",
++                            len(user_map.get("by_email", {})),
++                            sub_label,
++                        )
++                    except Exception as e:
++                        logger.warning(
++                            "Seerr sync: Failed to fetch users from %s: %s",
++                            sub_label,
++                            e,
++                        )
++                        user_map = {}
++
+                 # New request, create on subordinate
+                 media = req.get("media", {})
+-                new_id, error_msg = _create_request(sub_url, sub_api_key, req)
++                new_id, error_msg = _create_request(
++                    sub_url, sub_api_key, req, options, user_map
++                )
+ 
+                 if new_id:
+                     logger.info(
+-                        "Seerr sync: New request synced to %s for %s (tmdb=%s)",
++                        "Seerr sync: New request synced to %s for %s (tmdb=%s) as %s",
+                         sub_label,
+                         media.get("mediaType", "unknown"),
+                         media.get("tmdbId", "?"),
++                        _requester_label(req),
+                     )
+                     stats["new"] += 1
+-
+-                    # Clear any previous failure
+                     state.get("failed", {}).pop(failed_key, None)
+-
+-                    # Update state
+-                    if fp not in state.get("requests", {}):
+-                        state.setdefault("requests", {})[fp] = {
+-                            "primary_id": req.get("id"),
+-                            "subordinates": {},
+-                        }
++                    state.setdefault("requests", {}).setdefault(
++                        fp, {"primary_id": req.get("id"), "subordinates": {}}
++                    )
+                     state["requests"][fp]["primary_id"] = req.get("id")
+                     state["requests"][fp].setdefault("subordinates", {})[sub_label] = {
+                         "id": new_id,
+                         "status": current_status,
+                         "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                     }
+-
+-                    # If the request is already approved on primary, approve on subordinate too
++                    # If already approved on primary, approve on subordinate too
+                     if current_status == REQUEST_STATUS_APPROVED:
+                         _update_request_status(
+                             sub_url, sub_api_key, new_id, REQUEST_STATUS_APPROVED
+                         )
+-
+                 elif error_msg == "already_exists":
+                     # Not really a failure, just already there
+                     stats["already_synced"] += 1
+                 else:
+-                    # Track failure
+                     stats["failed"] += 1
+                     state.setdefault("failed", {})[failed_key] = {
+                         "failed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+@@ -631,15 +723,13 @@
+                     )
+ 
+         # Handle deletions if enabled
+-        if options.get("sync_deletes", True):
++        if options.get("sync_deletes", False):
+             synced_fps = set(state.get("requests", {}).keys())
+             deleted_fps = synced_fps - set(primary_fingerprints.keys())
+-
+             for fp in deleted_fps:
+                 req_state = state.get("requests", {}).get(fp, {})
+                 sub_state = req_state.get("subordinates", {}).get(sub_label, {})
+                 sub_id = sub_state.get("id")
+-
+                 if sub_id:
+                     if _delete_request(sub_url, sub_api_key, sub_id):
+                         logger.info(
+@@ -682,8 +772,8 @@
+                 skipped_msg,
+             )
+ 
+-    # Clean up deleted fingerprints from state (do this once after all subordinates)
+-    if options.get("sync_deletes", True):
++    # Clean up deleted fingerprints from state (once, after all subordinates)
++    if options.get("sync_deletes", False):
+         synced_fps = set(state.get("requests", {}).keys())
+         deleted_fps = synced_fps - set(primary_fingerprints.keys())
+         for fp in deleted_fps:
+@@ -704,51 +794,54 @@
+     _save_sync_state(state)
+ 
+ 
+-def _sync_loop() -> None:
+-    """Main sync loop that runs continuously."""
+-    logger.info("Seerr sync service started")
++# ---------------------------------------------------------------------------
++# Foreground loop + signal handling (replaces upstream's daemon thread)
++# ---------------------------------------------------------------------------
+ 
+-    while True:
+-        try:
+-            sync_cfg = CONFIG_MANAGER.get("seerr_sync", {})
+ 
+-            if not sync_cfg.get("enabled"):
+-                time.sleep(60)
+-                continue
++def _handle_signal(signum, frame):
++    global _SHUTDOWN
++    logger.info("Received signal %d, shutting down after current cycle", signum)
++    _SHUTDOWN = True
+ 
+-            interval = sync_cfg.get("poll_interval_seconds", 60)
+-            interval = max(10, interval)  # Minimum 10 seconds
+ 
+-            run_sync_cycle()
++def main() -> int:
++    signal.signal(signal.SIGTERM, _handle_signal)
++    signal.signal(signal.SIGINT, _handle_signal)
++
++    logger.info("Seerr sync service started (config: %s)", _CONFIG_FILE)
+ 
+-            time.sleep(interval)
++    while not _SHUTDOWN:
++        try:
++            cfg = _load_config()
++            log_level = cfg.get("log_level")
++            if log_level:
++                logging.getLogger().setLevel(log_level.upper())
++
++            if not cfg.get("enabled"):
++                logger.debug("Seerr sync disabled in config; sleeping")
++                _sleep_interruptible(60)
++                continue
++
++            interval = cfg.get("poll_interval_seconds", 60)
++            interval = max(10, interval)  # Minimum 10 seconds
+ 
++            run_sync_cycle(cfg)
++            _sleep_interruptible(interval)
+         except Exception as e:
+             logger.error("Seerr sync error: %s", e)
+-            time.sleep(60)
++            _sleep_interruptible(60)
+ 
++    logger.info("Seerr sync service stopped")
++    return 0
+ 
+-def start_seerr_sync_service() -> None:
+-    """Start the Seerr sync service in a background thread."""
+-    global _SYNC_THREAD
+-    sync_cfg = CONFIG_MANAGER.get("seerr_sync", {})
+ 
+-    if _SYNC_THREAD and _SYNC_THREAD.is_alive():
+-        logger.debug("Seerr sync service already running")
+-        return
+-
+-    if not sync_cfg.get("enabled"):
+-        logger.debug("Seerr sync service disabled")
+-        return
++def _sleep_interruptible(seconds: float) -> None:
++    """Sleep in short increments so SIGTERM exits promptly."""
++    deadline = time.time() + seconds
++    while not _SHUTDOWN and time.time() < deadline:
++        time.sleep(min(1.0, max(0.0, deadline - time.time())))
+ 
+-    # Validate configuration
+-    errors = validate_seerr_sync_config()
+-    if errors:
+-        for error in errors:
+-            logger.error("Seerr sync config error: %s", error)
+-        logger.error("Seerr sync service not started due to configuration errors")
+-        return
+ 
+-    _SYNC_THREAD = threading.Thread(target=_sync_loop, daemon=True, name="seerr-sync")
+-    _SYNC_THREAD.start()
+-    logger.info("Seerr sync service started in background")
++if __name__ == "__main__":
++    sys.exit(main())
