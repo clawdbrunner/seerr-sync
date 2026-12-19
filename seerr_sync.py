@@ -51,6 +51,17 @@ Changes vs upstream:
      directly on the subordinate, existed before the sync started, or arose
      from the strip_4k_flag collapse. Adopted requests immediately enter the
      normal status-propagation path.
+  8. NON-PENDING SUBORDINATE GUARD (patch vs upstream). Upstream POSTs
+     approve/decline whenever the stored status differs from the primary's,
+     even when the subordinate request is no longer pending (e.g. it already
+     completed, or a 4K primary request was collapsed onto a completed
+     non-4K subordinate via strip_4k_flag). Seerr answers 409 and, because
+     state is never updated, the POST repeats every cycle forever. This build
+     only propagates approve/decline to a PENDING subordinate request, treats
+     a 409 from approve/decline as terminal, records the primary status in
+     state with a "subordinate_not_pending:<status>" note, and makes the
+     remaining status-update warnings actionable (ids, action, HTTP code,
+     response body excerpt).
 
 Configuration
 -------------
@@ -260,6 +271,11 @@ def _seerr_req(
         except Exception:
             error_body = ""
         logger.debug("Seerr API error %s from %s: %s", e.code, url, error_body)
+        # Keep the body for callers: the stream can only be read once.
+        try:
+            e.seerr_body = error_body
+        except Exception:
+            pass
         raise
     except Exception as e:
         logger.debug("Seerr request failed to %s: %s", url, e)
@@ -321,16 +337,21 @@ def _request_match_key(request: dict, strip_4k: bool) -> str:
     return key
 
 
-def _fetch_subordinate_requests(url: str, api_key: str, strip_4k: bool) -> dict:
-    """Fetch all requests from a subordinate and return match_key -> {id, status}.
+def _fetch_subordinate_requests(url: str, api_key: str, strip_4k: bool) -> tuple:
+    """Fetch all requests from a subordinate.
+
+    Returns (match_map, status_by_id): match_map is match_key -> {id, status};
+    status_by_id is subordinate request id -> live status (used by the
+    non-pending guard, patch #8).
 
     Used to adopt pre-existing subordinate requests into sync state instead of
     re-POSTing them every cycle (patch vs upstream: upstream treats every 409
     as already-synced without recording the subordinate ID, so status changes
-    never reach those requests).  Failures are non-fatal: returns an empty map
-    and the cycle falls back to create/409 behaviour.
+    never reach those requests).  Failures are non-fatal: returns two empty
+    maps and the cycle falls back to create/409 behaviour.
     """
     match_map: dict = {}
+    status_by_id: dict = {}
     take = 100
     skip = 0
     try:
@@ -349,6 +370,8 @@ def _fetch_subordinate_requests(url: str, api_key: str, strip_4k: bool) -> dict:
                 match_map.setdefault(
                     key, {"id": req.get("id"), "status": req.get("status")}
                 )
+                if req.get("id") is not None:
+                    status_by_id[req.get("id")] = req.get("status")
             page_info = response.get("pageInfo", {})
             total_results = page_info.get("results", 0)
             if skip + len(results) >= total_results:
@@ -360,8 +383,8 @@ def _fetch_subordinate_requests(url: str, api_key: str, strip_4k: bool) -> dict:
             url,
             e,
         )
-        return {}
-    return match_map
+        return {}, {}
+    return match_map, status_by_id
 
 
 def _wait_for_seerr(url: str, api_key: str, timeout_s: int = 30) -> bool:
@@ -602,20 +625,61 @@ def _create_request(
         return None, str(e)
 
 
-def _update_request_status(url: str, api_key: str, request_id: int, status: int) -> bool:
-    """Update a request's status (approve/decline)."""
+def _update_request_status(
+    url: str,
+    api_key: str,
+    request_id: int,
+    status: int,
+    sub_label: Optional[str] = None,
+    primary_id=None,
+) -> str:
+    """Update a request's status (approve/decline).
+
+    Returns "ok", "conflict" (HTTP 409: the subordinate request is not
+    pending; terminal, the caller records it in state) or "error"
+    (retryable; the caller leaves state untouched).
+    """
+    if status == REQUEST_STATUS_APPROVED:
+        action = "approve"
+    elif status == REQUEST_STATUS_DECLINED:
+        action = "decline"
+    else:
+        return "error"
+    endpoint = _join_url(url, f"/api/v1/request/{request_id}/{action}")
     try:
-        if status == REQUEST_STATUS_APPROVED:
-            endpoint = _join_url(url, f"/api/v1/request/{request_id}/approve")
-        elif status == REQUEST_STATUS_DECLINED:
-            endpoint = _join_url(url, f"/api/v1/request/{request_id}/decline")
-        else:
-            return False
         _seerr_req(endpoint, api_key, method="POST")
-        return True
+        return "ok"
+    except urllib.error.HTTPError as e:
+        if e.code == 409:
+            return "conflict"
+        body = getattr(e, "seerr_body", None)
+        if body is None:
+            try:
+                body = e.read().decode("utf-8", "replace")
+            except Exception:
+                body = ""
+        logger.warning(
+            "Seerr sync: Failed to update request status on %s: sub request %s "
+            "(primary %s) action=%s HTTP %s: %s",
+            sub_label or url,
+            request_id,
+            primary_id if primary_id is not None else "?",
+            action,
+            e.code,
+            (body or "")[:200],
+        )
+        return "error"
     except Exception as e:
-        logger.warning("Failed to update request status: %s", e)
-        return False
+        logger.warning(
+            "Seerr sync: Failed to update request status on %s: sub request %s "
+            "(primary %s) action=%s HTTP n/a: %s",
+            sub_label or url,
+            request_id,
+            primary_id if primary_id is not None else "?",
+            action,
+            str(e)[:200],
+        )
+        return "error"
 
 
 def _delete_request(url: str, api_key: str, request_id: int) -> bool:
@@ -693,6 +757,7 @@ def run_sync_cycle(cfg: dict) -> None:
             "deleted": 0,
             "failed": 0,
             "skipped_failed": 0,
+            "skipped_not_pending": 0,
         }
 
         # Wait for subordinate to be ready
@@ -702,7 +767,7 @@ def run_sync_cycle(cfg: dict) -> None:
 
         # Fetch subordinate requests for adoption matching (patch vs upstream)
         strip_4k = options.get("strip_4k_flag", False)
-        sub_match_map = _fetch_subordinate_requests(
+        sub_match_map, sub_status_by_id = _fetch_subordinate_requests(
             sub_url, sub_api_key, strip_4k
         )
 
@@ -758,15 +823,39 @@ def run_sync_cycle(cfg: dict) -> None:
                         REQUEST_STATUS_APPROVED,
                         REQUEST_STATUS_DECLINED,
                     ):
-                        if _update_request_status(
-                            sub_url, sub_api_key, existing_id, current_status
+                        action = (
+                            "approve"
+                            if current_status == REQUEST_STATUS_APPROVED
+                            else "decline"
+                        )
+                        # Non-pending guard (patch #8): approve/decline only
+                        # applies to a PENDING subordinate request.
+                        live_status = sub_status_by_id.get(existing_id)
+                        if (
+                            live_status is not None
+                            and live_status != REQUEST_STATUS_PENDING
                         ):
+                            result = "not_pending"
+                            live_label = str(live_status)
+                        else:
+                            result = _update_request_status(
+                                sub_url,
+                                sub_api_key,
+                                existing_id,
+                                current_status,
+                                sub_label=sub_label,
+                                primary_id=req.get("id"),
+                            )
+                            # 409: Seerr says the request is not pending, but
+                            # the live status is unknown here.
+                            live_label = "unknown-409"
+                        media = req.get("media", {})
+                        if result == "ok":
                             status_name = (
                                 "approved"
                                 if current_status == REQUEST_STATUS_APPROVED
                                 else "declined"
                             )
-                            media = req.get("media", {})
                             logger.info(
                                 "Seerr sync: Status changed to %s on %s for %s (tmdb=%s)",
                                 status_name,
@@ -787,6 +876,35 @@ def run_sync_cycle(cfg: dict) -> None:
                                     "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
                                 ),
                             }
+                        elif result in ("not_pending", "conflict"):
+                            # Terminal: record the primary status so the next
+                            # cycle counts this request as already synced.
+                            logger.info(
+                                "Seerr sync: Skipped %s on %s request %s "
+                                "(primary %s, tmdb=%s): subordinate status %s "
+                                "is not pending",
+                                action,
+                                sub_label,
+                                existing_id,
+                                req.get("id"),
+                                media.get("tmdbId", "?"),
+                                live_label,
+                            )
+                            stats["skipped_not_pending"] += 1
+                            state.setdefault("requests", {}).setdefault(
+                                fp, {"subordinates": {}}
+                            )
+                            state["requests"][fp].setdefault("subordinates", {})[
+                                sub_label
+                            ] = {
+                                "id": existing_id,
+                                "status": current_status,
+                                "synced_at": time.strftime(
+                                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
+                                ),
+                                "note": f"subordinate_not_pending:{live_label}",
+                            }
+                        # "error": state untouched, retried next cycle.
                     else:
                         stats["already_synced"] += 1
                 else:
@@ -854,8 +972,15 @@ def run_sync_cycle(cfg: dict) -> None:
                     }
                     # If already approved on primary, approve on subordinate too
                     if current_status == REQUEST_STATUS_APPROVED:
+                        # Return value ignored (as upstream); failures are
+                        # logged by _update_request_status, never raised.
                         _update_request_status(
-                            sub_url, sub_api_key, new_id, REQUEST_STATUS_APPROVED
+                            sub_url,
+                            sub_api_key,
+                            new_id,
+                            REQUEST_STATUS_APPROVED,
+                            sub_label=sub_label,
+                            primary_id=req.get("id"),
                         )
                 elif error_msg in ("already_exists", "already_available"):
                     # Not really a failure, just already there or already in library

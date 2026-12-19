@@ -24,6 +24,7 @@ Useful during migrations: run two Seerr instances side by side, keep requests in
 | 1–5 | DUMB internals → standalone, external-only, user attribution, strip_4k, foreground loop | Extraction to run outside DUMB |
 | **6** | **Season-aware fingerprints** | Upstream fingerprints TV shows as `tv:tmdbId:is4k` with no season component. Follow-up season requests collapse onto the first request's fingerprint and silently never sync. This fork appends seasons (`tv:12345:False:1,2,3`). |
 | **7** | **Existing-request adoption** | Upstream treats 409 ("already exists") as already-synced without recording the subordinate request ID — so it re-POSTs every cycle forever and status changes never propagate. This fork pre-fetches the subordinate's request list each cycle and adopts pre-existing matches into state. |
+| **8** | **Non-pending subordinate guard** | Non-pending subordinate guard — stops the permanent approve→409 loop when a subordinate request already completed/failed (e.g. 4K→non-4K via strip_4k) |
 
 ## Configuration
 
